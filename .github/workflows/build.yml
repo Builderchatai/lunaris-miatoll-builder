@@ -1,0 +1,158 @@
+name: Build Lunaris 16.2 for miatoll
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner: 16vCPU = 750 GB disk (~375 free min, 8x burn); 8vCPU = 160 GB (~750 free min, 4x burn); 4vCPU/ubuntu-latest = 80 GB / ~14-90 GB (disk will likely run out)"
+        type: choice
+        default: blacksmith-16vcpu-ubuntu-2404
+        options:
+          - blacksmith-16vcpu-ubuntu-2404
+          - blacksmith-8vcpu-ubuntu-2404
+          - blacksmith-4vcpu-ubuntu-2404
+          - ubuntu-latest
+      variant:
+        description: "Build variant"
+        type: choice
+        default: userdebug
+        options:
+          - userdebug
+          - user
+          - eng
+      gms:
+        description: "Include GApps (WITH_GMS := true)"
+        type: boolean
+        default: true
+      ccache_gb:
+        description: "ccache size in GB (0 = disabled)"
+        type: string
+        default: "9"
+
+concurrency:
+  group: lunaris-miatoll-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@v4
+
+      - name: Runner info
+        run: |
+          echo "Runner: ${{ inputs.runner }}"
+          echo "CPUs: $(nproc)"
+          free -h
+          df -h / /home /mnt 2>/dev/null || df -h
+
+      - name: Free disk space (GitHub-hosted only)
+        if: inputs.runner == 'ubuntu-latest'
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl erofs-utils flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick kmod lib32readline-dev lib32z1-dev libdw-dev \
+            libelf-dev libgnutls28-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lz4 \
+            lzop pngcrush protobuf-compiler python3-protobuf python-is-python3 rsync schedtool \
+            squashfs-tools xsltproc xxd zip zlib1g-dev
+          git lfs install
+          git config --global user.email "builder@users.noreply.github.com"
+          git config --global user.name "Builder"
+          git config --global trailer.changeid.key "Change-Id"
+
+      - name: Install repo tool
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Configure ccache
+        if: inputs.ccache_gb != '0'
+        run: |
+          echo "USE_CCACHE=1" >> "$GITHUB_ENV"
+          echo "CCACHE_EXEC=/usr/bin/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=1" >> "$GITHUB_ENV"
+          ccache -M "${{ inputs.ccache_gb }}G"
+          ccache -z
+
+      - name: Restore ccache
+        if: inputs.ccache_gb != '0'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ inputs.variant }}-gms-${{ inputs.gms }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.variant }}-gms-${{ inputs.gms }}-
+
+      - name: Sync Lunaris 16.2 source
+        run: |
+          set -o pipefail
+          mkdir -p "$HOME/android/lunaris"
+          cd "$HOME/android/lunaris"
+          repo init -u https://github.com/Lunaris-AOSP/android.git -b 16.2 \
+            --git-lfs --no-clone-bundle --depth=1
+          mkdir -p .repo/local_manifests
+          cp "$GITHUB_WORKSPACE/miatoll.xml" .repo/local_manifests/miatoll.xml
+          repo sync -c --force-sync --no-clone-bundle --no-tags -j"$(nproc)"
+          df -h /
+
+      - name: Apply build config
+        run: |
+          cd "$HOME/android/lunaris"
+          sed -i "s/^WITH_GMS := true/WITH_GMS := ${{ inputs.gms }}/" \
+            device/xiaomi/miatoll/lineage_miatoll.mk
+          grep -n "WITH_GMS" device/xiaomi/miatoll/lineage_miatoll.mk
+
+      - name: Build ROM
+        run: |
+          cd "$HOME/android/lunaris"
+          source build/envsetup.sh
+          lunch "lineage_miatoll-${{ inputs.variant }}"
+          m bacon -j"$(nproc)"
+          df -h /
+
+      - name: Collect outputs
+        if: success()
+        run: |
+          set -euo pipefail
+          OUT="$HOME/android/lunaris/out/target/product/miatoll"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          ls -lh "$OUT"
+          shopt -s nullglob
+          files=("$OUT"/*.zip "$OUT"/*.img)
+          for f in "${files[@]}"; do
+            case "$(basename "$f")" in
+              super_empty.img|vbmeta_empty.img) continue ;;
+            esac
+            cp "$f" "$GITHUB_WORKSPACE/artifacts/"
+          done
+          ls -lh "$GITHUB_WORKSPACE/artifacts"
+
+      - name: Upload ROM artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunaris-16.2-miatoll-${{ inputs.variant }}-${{ inputs.gms }}-${{ github.run_number }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: ccache stats
+        if: always() && inputs.ccache_gb != '0'
+        run: ccache -s || true
