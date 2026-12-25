@@ -62,5 +62,6 @@ adb sideload <rom>.zip
 ## Notes
 
 - ccache is persisted with `actions/cache` (GitHub limit ~10 GB/repo); first build is cold.
+- Lunch target format for Lunaris 16.2 (Android 16): `lineage_miatoll-bp4a-<variant>` (from Lunaris README).
 - `userdebug` uses test-keys; add your own signing keys later for release builds.
 - To go vanilla (no GApps), uncheck `gms` when running the workflow.
